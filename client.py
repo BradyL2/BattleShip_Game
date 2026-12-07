@@ -1,8 +1,13 @@
-"""Battleship game client (Sprint 3).
+"""Battleship game client (Sprint 5).
 
 Connects to the server over TCP, speaks newline delimited JSON
-(see protocol_blueprint.md), and draws the boards in the terminal.
+(see sprint_1_protocol.md), and draws the boards in the terminal.
 One thread: selectors watches both the server socket and the keyboard.
+
+Reconnect: if this client is closed mid-game (Ctrl+C or closing the
+terminal), run it again with the same alias within 60 seconds and the
+server sends STATE_RESUME so the game continues where it left off.
+Typing 'quit' instead forfeits the game.
 
 Usage:
     python3 client.py -i server.langerman.edu -p 8080
@@ -14,6 +19,7 @@ import random
 import re
 import selectors
 import socket
+import struct
 import sys
 import time
 
@@ -173,6 +179,13 @@ class GameClient:
             self.send("PLACE_SHIPS", {"ships": ships})
         elif msg_type == "STATE_UPDATE":
             self.handle_state(payload)
+        elif msg_type == "PLAYER_DISCONNECTED":
+            print(f"\n[INFO] {payload['alias']} ({payload['role']}) "
+                  f"disconnected. Game paused; the server is holding the "
+                  f"game for {payload['grace_seconds']}s so they can "
+                  f"reconnect...")
+        elif msg_type == "STATE_RESUME":
+            self.resume(payload)
         elif msg_type == "ERROR":
             print(f"[ERROR {payload['code']}] {payload['detail']}")
             if payload["code"] == "GAME_FULL":
@@ -201,12 +214,43 @@ class GameClient:
                 text += f" - {shot['ship_sunk']} sunk!"
             print(text)
         self.draw_boards(payload["boards"])
+        self.print_scores(payload)
+        self.prompt_turn()
+
+    def print_scores(self, payload):
         scores = payload["scores"]
         remaining = payload["ships_remaining"]
         print(f"Score  You: {scores[self.role]}  "
               f"{self.opponent_alias}: {scores[self.opponent_role]}   "
               f"Ships left  You: {remaining[self.role]}  "
               f"{self.opponent_alias}: {remaining[self.opponent_role]}")
+
+    def resume(self, payload):
+        """STATE_RESUME: restore the game exactly where it was."""
+        self.role = payload["role"]
+        self.opponent_alias = payload["opponent"]
+        if self.role == "PLAYER_1":
+            self.opponent_role = "PLAYER_2"
+        else:
+            self.opponent_role = "PLAYER_1"
+        self.my_cells = set()
+        for row, col in payload["my_ships"]:
+            self.my_cells.add((row, col))
+        print(f"\n[STATE_RESUME] Game resumed: you are {self.role} vs "
+              f"{self.opponent_alias}")
+        if payload["phase"] == "PLACEMENT":
+            if payload["ships_placed"]:
+                print("[PLACEMENT] Your ships are placed. "
+                      "Waiting for the other player...")
+            else:
+                ships, self.my_cells = random_placement(payload["fleet"])
+                print("[PLACEMENT] Placing your 5 ships randomly...")
+                self.send("PLACE_SHIPS", {"ships": ships})
+            return
+        self.phase = "BATTLE"
+        self.turn = payload["turn"]
+        self.draw_boards(payload["boards"])
+        self.print_scores(payload)
         self.prompt_turn()
 
     def show_game_over(self, payload):
@@ -225,7 +269,7 @@ class GameClient:
         text = line.strip().lower()
         if text in ("quit", "exit", "q"):
             self.send("DISCONNECT", {"reason": "QUIT"})
-            print("[INFO] You quit the game.")
+            print("[INFO] You quit the game (forfeit).")
             self.running = False
             return
         if self.phase != "BATTLE":
@@ -286,8 +330,13 @@ def main():
                 if not client.running:
                     break
     except KeyboardInterrupt:
-        client.send("DISCONNECT", {"reason": "QUIT"})
-        print("\n[INFO] You quit the game.")
+        # Abrupt stop: no DISCONNECT message. SO_LINGER 0 makes close()
+        # send a TCP RST, so the server sees a ConnectionResetError and
+        # holds the game for 60s instead of ending it.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                        struct.pack("ii", 1, 0))
+        print("\n[INFO] Client stopped abruptly (Ctrl+C). Run client.py "
+              "again with the same alias within 60s to rejoin.")
     except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
         print("\n[ERROR] Lost connection to the server.")
     finally:

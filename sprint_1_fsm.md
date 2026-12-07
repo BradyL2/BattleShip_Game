@@ -21,7 +21,7 @@ WAITING_FOR_PLAYERS --> GAME_START : second CONNECT, assign PLAYER_2
 
 GAME_START --> SHIP_PLACEMENT : send GAME_START with roles and battleship list to both players
 
-GAME_START --> GAME_OVER : a player drops before placement, opponent wins by forfeit. 
+GAME_START --> GAME_OVER : a player sends DISCONNECT before placement, opponent wins by forfeit
 
 SHIP_PLACEMENT --> SHIP_PLACEMENT : invalid PLACE_SHIPS, send ERROR INVALID_PLACEMENT
 
@@ -29,7 +29,11 @@ SHIP_PLACEMENT --> SHIP_PLACEMENT : valid PLACE_SHIPS from one player, broadcast
 
 SHIP_PLACEMENT --> PLAYER_TURN : both battleship fleets placed, pick first player at random, broadcast STATE_UPDATE
 
-SHIP_PLACEMENT --> GAME_OVER : a player disconnects, opponent wins automatically by forfeit
+SHIP_PLACEMENT --> SHIP_PLACEMENT : EOF, ConnectionResetError, or BrokenPipeError, player is TEMPORARILY_DISCONNECTED, state held 60s, send PLAYER_DISCONNECTED
+
+SHIP_PLACEMENT --> SHIP_PLACEMENT : dropped player reconnects with same alias within 60s, send STATE_RESUME to both
+
+SHIP_PLACEMENT --> GAME_OVER : DISCONNECT message, or dropped player not back within 60s, opponent wins by forfeit
 
 PLAYER_TURN --> PLAYER_TURN : MOVE from a player out of turn, send ERROR NOT_YOUR_TURN
 
@@ -37,7 +41,11 @@ PLAYER_TURN --> PLAYER_TURN : malformed or unknown message, send ERROR
 
 PLAYER_TURN --> EVALUATE_MOVE : MOVE from active player
 
-PLAYER_TURN --> GAME_OVER : DISCONNECT, EOF, reset or timeout, opponent automatically wins by forfeit
+PLAYER_TURN --> PLAYER_TURN : EOF, ConnectionResetError, or BrokenPipeError, player is TEMPORARILY_DISCONNECTED, moves and turn timer paused, state held 60s, send PLAYER_DISCONNECTED
+
+PLAYER_TURN --> PLAYER_TURN : dropped player reconnects with same alias within 60s, send STATE_RESUME to both
+
+PLAYER_TURN --> GAME_OVER : DISCONNECT message, 120 second turn timeout, or dropped player not back within 60s, opponent wins by forfeit
 
 EVALUATE_MOVE --> PLAYER_TURN : out of bounds or repeated grid coordinate move, send ERROR, that same player tries again
 
@@ -79,16 +87,24 @@ CLEANUP --> [*] : shuts down server
 | 'WAITING_FOR_PLAYERS' | invalid or unknown message | none | send 'ERROR' | 'WAITING_FOR_PLAYERS' |
 | 'WAITING_FOR_PLAYERS' | 'CONNECT' | one player waiting | assign 'PLAYER_2' | 'GAME_START' |
 | 'GAME_START' | Players assigned roles | 'GAME_START' messages sent to players | none | 'SHIP_PLACEMENT' |
-| 'GAME_START' | Disconnect | one player left | opponent wins by forfeit | 'GAME_OVER' |
+| 'GAME_START' | 'DISCONNECT' message | one player quits | opponent wins by forfeit | 'GAME_OVER' |
 | 'SHIP_PLACEMENT' | 'PLACE_SHIPS' | invalid placement | send 'ERROR INVALID_PLACEMENT' | 'SHIP_PLACEMENT' |
 | 'SHIP_PLACEMENT' | 'PLACE_SHIPS' | other player not ready, valid | Broadcast 'STATE_UPDATE' (ready) | 'SHIP_PLACEMENT' |
 | 'SHIP_PLACEMENT' | 'PLACE_SHIPS' | other player ready, valid | first player picked at random, broadcast 'STATE_UPDATE' | 'PLAYER_TURN' |
 | 'SHIP_PLACEMENT' | 'MOVE' | Game not started | send 'ERROR WRONG_PHASE' | 'SHIP_PLACEMENT' |
-| 'SHIP_PLACEMENT' | Disconnect | Either player | Opponent wins automatically by forfeit | 'GAME_OVER' |
+| 'SHIP_PLACEMENT' | 'DISCONNECT' message ('quit') | either player | opponent wins by forfeit | 'GAME_OVER' |
+| 'SHIP_PLACEMENT' | EOF, 'ConnectionResetError', or 'BrokenPipeError' | either player | mark player 'TEMPORARILY_DISCONNECTED', keep state, send 'PLAYER_DISCONNECTED' | 'SHIP_PLACEMENT' |
+| 'SHIP_PLACEMENT' | 'CONNECT' with the dropped player's alias | within 60 seconds | attach new socket, send 'STATE_RESUME' to both | 'SHIP_PLACEMENT' |
+| 'SHIP_PLACEMENT' | 60 second grace period ends | dropped player did not return | opponent wins by forfeit | 'GAME_OVER' |
 | 'PLAYER_TURN' | 'MOVE' | message sent wasn't from active player | send 'ERROR NOT_YOUR_TURN' | 'PLAYER_TURN' |
 | 'PLAYER_TURN' | Invalid or unknown message | none | send 'ERROR' | 'PLAYER_TURN' |
 | 'PLAYER_TURN' | 'MOVE' | active player is sender | message forwarded to evaluation | 'EVALUATE_MOVE' |
-| 'PLAYER_TURN' | 'DISCONNECT', EOF, exception, or 120 second timeout | either player | opponent wins by forfeit | 'GAME_OVER' |
+| 'PLAYER_TURN' | 'MOVE' | opponent is temporarily disconnected | send 'ERROR OPPONENT_DISCONNECTED' | 'PLAYER_TURN' |
+| 'PLAYER_TURN' | 'DISCONNECT' message ('quit') | either player | opponent wins by forfeit | 'GAME_OVER' |
+| 'PLAYER_TURN' | EOF, 'ConnectionResetError', or 'BrokenPipeError' | either player | mark player 'TEMPORARILY_DISCONNECTED', keep state, pause moves and turn timer, send 'PLAYER_DISCONNECTED' | 'PLAYER_TURN' |
+| 'PLAYER_TURN' | 'CONNECT' with the dropped player's alias | within 60 seconds | attach new socket, send 'STATE_RESUME' to both | 'PLAYER_TURN' |
+| 'PLAYER_TURN' | 60 second grace period ends | dropped player did not return | opponent wins by forfeit | 'GAME_OVER' |
+| 'PLAYER_TURN' | 120 second turn timeout | both players connected | opponent wins by forfeit | 'GAME_OVER' |
 | 'EVALUATE_MOVE' | Invalid coordinates or repeats coordinate | none | send 'ERROR', player tries again | 'PLAYER_TURN' |
 | 'EVALUATE_MOVE' | valid shot | none | mark MISS, HIT, or SUNK | 'CHECK_WIN_DRAW' |
 | 'CHECK_WIN_DRAW' | turn result | HIT or SUNK, enemy battleships still remain | Broadcast 'STATE_UPDATE', same player's turn | 'PLAYER_TURN' |
@@ -106,8 +122,8 @@ CLEANUP --> [*] : shuts down server
 - **Wrong phase:** PLACE_SHIPS during the game, or a MOVE during placement phase, gets returned with 'ERROR WRONG_PHASE'. 
 - **Malformed payloads:** Missing keys, unknown message types, or invalid JSON format gets 'ERROR' and then discarded. The connection continues to stay open afterwards.
 - **Third player tries to join:** The running game isn't effected and third player trying to join gets 'ERROR GAME_FULL'
-- **Graceful disconnect:** A EOF ('recv()' returns 'b""') or a 'DISCONNECT' message after the game starts results in the room changed to 'GAME_OVER' with an outcome of 'FORFEIT' for the opponent.
-- **Abrupt disconnect:** 'ConnectionAbortedError', 'TimeoutError', 'ConnectionResetError', or 'BrokenPipeError' is handled at every send and receive message exactly like a graceful disconnect, so the server continues running and doesn't crash
+- **Quit:** a 'DISCONNECT' message after the game starts ends the game with 'FORFEIT' for the opponent.
+- **Abrupt disconnect (Sprint 5):** EOF ('recv()' returns 'b""'), 'ConnectionResetError', 'BrokenPipeError', or 'ConnectionAbortedError' does not end the game. The player is marked 'TEMPORARILY_DISCONNECTED' for 60 seconds while the server keeps the boards, ships, scores, and turn in memory, sends 'PLAYER_DISCONNECTED' to the other player, and pauses moves and the turn timer. Reconnecting with the same alias sends 'STATE_RESUME' to both players. If the player does not return in time, the opponent wins by forfeit. The server never crashes on these errors.
 - **Disconnected while sending GAME_OVER:** if the remaining player inside the game leaves in the middle of 'GAME_OVER', the server continues to 'CLEANUP'. 
 - **Post game reset:** Both players have their board, ship positions, shot history, scores, and boards cleared, and returns to 'WAITING_FOR_PLAYERS', for a new round to start, without having to restart the server
 

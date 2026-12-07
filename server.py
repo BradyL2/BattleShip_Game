@@ -1,9 +1,14 @@
-"""Battleship game server (Sprint 3).
+"""Battleship game server (Sprint 5).
 
 One process, one thread, non-blocking sockets multiplexed with
-selectors.DefaultSelector() (see concurrency_design.md).
-Messages are newline delimited UTF-8 JSON (see protocol_blueprint.md).
-The server FSM follows fsm_specification.md.
+selectors.DefaultSelector() (see sprint_2_concurrency.md).
+Messages are newline delimited UTF-8 JSON (see sprint_1_protocol.md).
+The server FSM follows sprint_1_fsm.md.
+
+Stateful reconnect: if a player's connection drops mid-game, the server
+keeps the game (boards, ships, scores, turn) for GRACE_PERIOD seconds.
+If the same alias connects again in time, the new socket takes the old
+seat and both players get a STATE_RESUME message.
 
 Usage:
     python3 server.py -p 8080
@@ -21,6 +26,7 @@ import time
 BOARD_SIZE = 10
 MAX_MESSAGE_SIZE = 4096
 TURN_TIMEOUT = 120
+GRACE_PERIOD = 60
 FLEET = [
     {"name": "Carrier", "size": 5},
     {"name": "Battleship", "size": 4},
@@ -31,6 +37,7 @@ FLEET = [
 MESSAGE_TYPES = [
     "CONNECT", "LOBBY_WAIT", "GAME_START", "PLACE_SHIPS", "MOVE",
     "STATE_UPDATE", "ERROR", "DISCONNECT", "GAME_OVER",
+    "PLAYER_DISCONNECTED", "STATE_RESUME",
 ]
 REQUIRED_KEYS = ["msg_type", "player_id", "timestamp", "payload"]
 ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9_]{1,16}$")
@@ -153,11 +160,22 @@ class GameServer:
         self.scores = {"PLAYER_1": 0, "PLAYER_2": 0}
         self.turn = None
         self.turn_started = None
+        # Players whose connection dropped mid-game:
+        # role -> {"alias": ..., "since": time they dropped}
+        self.away = {}
 
     def opponent(self, role):
         if role == "PLAYER_1":
             return "PLAYER_2"
         return "PLAYER_1"
+
+    def alias_of(self, role):
+        """Alias for a role, whether that player is connected or away."""
+        if role in self.players:
+            return self.players[role].alias
+        if role in self.away:
+            return self.away[role]["alias"]
+        return role
 
     # ---------- sending ----------
 
@@ -201,6 +219,7 @@ class GameServer:
                     else:
                         self.service(key, mask)
                 self.check_turn_timeout()
+                self.check_grace_period()
         except KeyboardInterrupt:
             print("\n[SERVER] Shutting down")
         finally:
@@ -224,8 +243,11 @@ class GameServer:
         """Receive bytes, split on newlines, handle each full message."""
         try:
             data = session.sock.recv(4096)
-        except (ConnectionResetError, ConnectionAbortedError, TimeoutError):
-            self.drop(session, "connection lost")
+        except (ConnectionResetError, ConnectionAbortedError,
+                TimeoutError) as error:
+            print(f"[SERVER] Caught {type(error).__name__} while reading "
+                  f"from {session.alias or session.address}")
+            self.drop(session, type(error).__name__)
             return
         if not data:
             self.drop(session, "EOF")
@@ -247,8 +269,11 @@ class GameServer:
         try:
             sent = session.sock.send(session.bout)
             session.bout = session.bout[sent:]
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            self.drop(session, "send failed")
+        except (BrokenPipeError, ConnectionResetError,
+                ConnectionAbortedError) as error:
+            print(f"[SERVER] Caught {type(error).__name__} while sending "
+                  f"to {session.alias or session.address}")
+            self.drop(session, type(error).__name__)
             return
         if not session.bout:
             if session.closing:
@@ -313,6 +338,10 @@ class GameServer:
             self.send_error(session, "MALFORMED_MESSAGE",
                             "alias must be 1-16 letters, digits, or _")
             return
+        for role, info in self.away.items():
+            if info["alias"] == alias:
+                self.resume_player(session, role)
+                return
         if self.state != "WAITING_FOR_PLAYERS" or len(self.players) >= 2:
             self.send_error(session, "GAME_FULL", "two players already joined")
             session.closing = True
@@ -371,6 +400,10 @@ class GameServer:
             self.send_error(session, "WRONG_PHASE",
                             "moves are only allowed during battle")
             return
+        if self.away:
+            self.send_error(session, "OPPONENT_DISCONNECTED",
+                            "game is paused until your opponent reconnects")
+            return
         if session.role != self.turn:
             self.send_error(session, "NOT_YOUR_TURN",
                             f"It is {self.turn}'s turn")
@@ -427,13 +460,17 @@ class GameServer:
                 count += 1
         return count
 
-    def broadcast_battle_state(self, last_shot):
+    def boards_payload(self):
+        """Both shot boards as lists of strings ('.', 'H', 'M')."""
         boards = {}
         for role in ("PLAYER_1", "PLAYER_2"):
             rows = []
             for row in self.shots[role]:
                 rows.append("".join(row))
             boards[role] = rows
+        return boards
+
+    def broadcast_battle_state(self, last_shot):
         self.broadcast(make_message("STATE_UPDATE", {
             "phase": "BATTLE",
             "last_shot": last_shot,
@@ -442,11 +479,12 @@ class GameServer:
             "ships_remaining": {
                 "PLAYER_1": self.ships_left("PLAYER_1"),
                 "PLAYER_2": self.ships_left("PLAYER_2")},
-            "boards": boards}))
+            "boards": self.boards_payload()}))
 
     def check_turn_timeout(self):
-        """Forfeit a player who takes longer than 120 seconds."""
-        if self.state == "PLAYER_TURN" and \
+        """Forfeit a player who takes longer than 120 seconds.
+        The turn clock is paused while a player is disconnected."""
+        if self.state == "PLAYER_TURN" and not self.away and \
                 time.time() - self.turn_started > TURN_TIMEOUT:
             slow = self.turn
             print(f"[SERVER] {slow} timed out")
@@ -458,8 +496,8 @@ class GameServer:
     def finish_game(self, outcome, winner, reason):
         """Send GAME_OVER, update the leaderboard, and start over."""
         self.set_state("GAME_OVER")
-        if winner in self.players:
-            alias = self.players[winner].alias
+        if winner in self.players or winner in self.away:
+            alias = self.alias_of(winner)
             self.leaderboard[alias] = self.leaderboard.get(alias, 0) + 1
         self.broadcast(make_message("GAME_OVER", {
             "outcome": outcome,
@@ -474,7 +512,12 @@ class GameServer:
         self.set_state("WAITING_FOR_PLAYERS")
 
     def drop(self, session, reason):
-        """Handle a DISCONNECT, EOF, or socket error from one client."""
+        """Handle a DISCONNECT, EOF, or socket error from one client.
+
+        reason is "QUIT" for a DISCONNECT message (forfeit), otherwise
+        the connection dropped (EOF or an exception name) and the game
+        is held for GRACE_PERIOD seconds so the player can reconnect.
+        """
         print(f"[SERVER] {session.alias or session.address} left ({reason})")
         self.close_socket(session)
         role = session.role
@@ -486,8 +529,69 @@ class GameServer:
             self.reset_game()
             self.set_state("WAITING_FOR_PLAYERS")
             return
-        self.finish_game("FORFEIT", self.opponent(role),
-                         f"{role} disconnected")
+        if reason == "QUIT":
+            self.finish_game("FORFEIT", self.opponent(role), f"{role} quit")
+            return
+        # Abrupt drop: keep everything and wait for the player to return.
+        self.away[role] = {"alias": session.alias, "since": time.time()}
+        print(f"[SERVER] {session.alias} ({role}) is TEMPORARILY_DISCONNECTED;"
+              f" holding game state for {GRACE_PERIOD}s")
+        print(f"[SERVER] State kept in memory: phase={self.state} "
+              f"turn={self.turn} scores={self.scores} "
+              f"ships_placed={sorted(self.fleets)}")
+        self.broadcast(make_message("PLAYER_DISCONNECTED", {
+            "role": role,
+            "alias": session.alias,
+            "grace_seconds": GRACE_PERIOD}))
+
+    def check_grace_period(self):
+        """End the game if a dropped player does not return in time."""
+        for role, info in list(self.away.items()):
+            if time.time() - info["since"] > GRACE_PERIOD:
+                print(f"[SERVER] {info['alias']} ({role}) did not reconnect "
+                      f"within {GRACE_PERIOD}s")
+                self.finish_game("FORFEIT", self.opponent(role),
+                                 f"{role} did not reconnect within "
+                                 f"{GRACE_PERIOD}s")
+                return
+
+    def resume_player(self, session, role):
+        """Attach a returning player's new socket to their old seat."""
+        session.alias = self.away[role]["alias"]
+        session.role = role
+        self.players[role] = session
+        del self.away[role]
+        if self.turn_started is not None:
+            self.turn_started = time.time()  # restart the paused turn clock
+        print(f"[SERVER] {session.alias} reconnected as {role}; socket "
+              f"re-attached, sending STATE_RESUME")
+        for player_role, player in self.players.items():
+            self.send(player, make_message("STATE_RESUME",
+                                           self.resume_payload(player_role)))
+
+    def resume_payload(self, role):
+        """Everything a client needs to redraw the game where it left off."""
+        my_ships = []
+        for ship in self.fleets.get(role, []):
+            for row, col in sorted(ship["cells"]):
+                my_ships.append([row, col])
+        payload = {
+            "role": role,
+            "opponent": self.alias_of(self.opponent(role)),
+            "opponent_connected": self.opponent(role) in self.players,
+            "phase": "BATTLE" if self.state == "PLAYER_TURN" else "PLACEMENT",
+            "fleet": FLEET,
+            "ships_placed": role in self.fleets,
+            "my_ships": my_ships,
+            "turn": self.turn,
+            "scores": dict(self.scores),
+        }
+        if payload["phase"] == "BATTLE":
+            payload["ships_remaining"] = {
+                "PLAYER_1": self.ships_left("PLAYER_1"),
+                "PLAYER_2": self.ships_left("PLAYER_2")}
+            payload["boards"] = self.boards_payload()
+        return payload
 
 
 def main():

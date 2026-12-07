@@ -13,8 +13,8 @@ The server is **one process with one thread** running an event loop on `selector
 1. **Listen:** create a TCP socket, `bind()`, `listen()`, `setblocking(False)`, and register it with `EVENT_READ`.
 2. **Accept:** once the listening socket is readable, `accept()` the client, set it to not block, and register it with a session object holding an input buffer (`bin`) and an output buffer (`bout`).
 3. **Register player:** the first `CONNECT` becomes PLAYER_1 (gets `LOBBY_WAIT`). The second becomes PLAYER_2, and both get `GAME_START`. A third player trying to join gets `ERROR GAME_FULL` and is closed. 
-4. **Service:** the loop calls `sel.select(timeout = 1.0)`. On `EVENT_READ` it then calls `recv()`, splits complete messages on `\n`, and handles each one. On `EVENT_WRITE` it calls `send()` for what is waiting in `bout`. The 1 second timeout lets the loop check the 120 second turn limit.
-5. **Teardown:** on `DISCONNECT`, `recv()` returning `b""`, or a socket error, call `sel.unregister()` and `close()`, and then send the other player `GAME_OVER` (FORFEIT). Then, reset the game for another round.
+4. **Service:** the loop calls `sel.select(timeout = 1.0)`. On `EVENT_READ` it then calls `recv()`, splits complete messages on `\n`, and handles each one. On `EVENT_WRITE` it calls `send()` for what is waiting in `bout`. The 1 second timeout lets the loop check the 120 second turn limit and the 60 second reconnect grace period.
+5. **Teardown:** on a `DISCONNECT` message, call `sel.unregister()` and `close()`, send the other player `GAME_OVER` (FORFEIT), and reset the game for another round. On `recv()` returning `b""` or a socket error (`ConnectionResetError`, `BrokenPipeError`) mid-game, unregister and close only that socket, mark the player `TEMPORARILY_DISCONNECTED`, and keep the game state in memory for 60 seconds (Sprint 5). A new socket that sends `CONNECT` with the same alias is attached to that player's seat and both players get `STATE_RESUME`. If 60 seconds pass, the other player wins by forfeit.
 
 ## 2. Thread Safety: Event loop state isolation
 

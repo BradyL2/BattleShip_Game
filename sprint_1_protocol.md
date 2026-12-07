@@ -65,7 +65,7 @@ Each message contains these 4 keys.
 
 | Key | Type | Definition | Required |
 |-|-|-|-|
-| 'msg_type' | String | One of 9 possible message types in section 4| yes |
+| 'msg_type' | String | One of 11 possible message types in section 4| yes |
 | 'player_id' | String| Sender's alias (1-16 letters, digits, or underscores) or '"SERVER"' | yes |
 | 'timestamp' | Integer | Unix time in seconds when message was sent | yes |
 | 'payload' | Object | Different fields that are specific to each different message type. '{}' if there are none | yes |
@@ -90,6 +90,8 @@ Each message contains these 4 keys.
 | 7 | 'ERROR' | Rejects any malformed, invalid, or out of turn messages | Server -> Client|
 | 8 | 'DISCONNECT' | Forfeit/Quit game on purpose | Client -> Server |
 | 9 | 'GAME_OVER' | Reveal and announce the winner and final scores | Server -> Clients |
+| 10 | 'PLAYER_DISCONNECTED' | Tells the remaining player that the opponent dropped and the game is paused for 60 seconds | Server -> Client |
+| 11 | 'STATE_RESUME' | Restores the full game (role, boards, own ships, scores, turn) after a player reconnects | Server -> Clients |
 
 ### Connect
 
@@ -225,9 +227,10 @@ After a 'HIT' or 'SUNK', the same player that just fired, gets to fire again. Af
 | 'INVALID_PLACEMENT' | Battleships missing, repeated, off the grid board, or overlapping |
 | 'WRONG_PHASE' | MOVE during placement, or PLACE_SHIPS during battle phase |
 | 'MALFORMED_MESSAGE' | not valid JSON format, or a required key is missing |
-| 'UNKNOWN_MESSAGE_TYPE' | 'msg_type' isn't one of the 9 specified types |
+| 'UNKNOWN_MESSAGE_TYPE' | 'msg_type' isn't one of the 11 specified types |
 | 'MESSAGE_TOO_LARGE' | More than the maximum 4096 bytes arrived without a newline '0x0A' |
 | 'GAME_FULL' | CONNECT received while two players are already connected to the game room |
+| 'OPPONENT_DISCONNECTED' | MOVE sent while the opponent is temporarily disconnected (game paused for up to 60 seconds) |
 
 ```json
 {"msg_type":"ERROR","player_id":"SERVER","timestamp":1791100050,"payload":{"code":"NOT_YOUR_TURN","detail":"It is PLAYER_2's turn"}}
@@ -263,6 +266,44 @@ After a 'HIT' or 'SUNK', the same player that just fired, gets to fire again. Af
 ```
 
 'WIN' means that one of the players hit all 17 enemy battleships and sunk them. 'FORFEIT' means a player disconnected after the game started and since battleship can't end in a draw, 'DRAW' is never sent. 
+
+### PLAYER_DISCONNECTED
+
+**Direction:** Server -> Client (the player still connected)
+**Purpose:** The opponent's connection dropped. The server is holding the game for the grace period.
+
+| Payload field | Type | Meaning |
+|-|-|-|
+| 'role' | String | Role of the player who dropped |
+| 'alias' | String | Alias of the player who dropped |
+| 'grace_seconds' | Integer | How long the server waits for them (60) |
+
+```json
+{"msg_type":"PLAYER_DISCONNECTED","player_id":"SERVER","timestamp":1791100200,"payload":{"role":"PLAYER_1","alias":"Brady","grace_seconds":60}}
+```
+
+### STATE_RESUME
+
+**Direction:** Server -> Clients (both players)
+**Purpose:** Sent when a dropped player reconnects with the same alias within 60 seconds, so both clients continue from the exact same state.
+
+| Payload field | Type | Meaning |
+|-|-|-|
+| 'role' | String | The receiving player's role |
+| 'opponent' | String | Opponent's alias |
+| 'opponent_connected' | Boolean | Whether the opponent is connected |
+| 'phase' | String | '"PLACEMENT"' or '"BATTLE"' |
+| 'fleet' | Array | Ship names and sizes |
+| 'ships_placed' | Boolean | Whether this player already placed ships |
+| 'my_ships' | Array | The receiving player's own ship cells '[row, col]' |
+| 'turn' | String | Whose turn it is |
+| 'scores' | Object | Hits landed by each player |
+| 'ships_remaining' | Object | Ships left for each player (BATTLE only) |
+| 'boards' | Object | Shot boards for both players (BATTLE only) |
+
+```json
+{"msg_type":"STATE_RESUME","player_id":"SERVER","timestamp":1791100230,"payload":{"role":"PLAYER_1","opponent":"Alex","opponent_connected":true,"phase":"BATTLE","ships_placed":true,"my_ships":[[0,5],[1,5]],"turn":"PLAYER_1","scores":{"PLAYER_1":3,"PLAYER_2":1},"ships_remaining":{"PLAYER_1":5,"PLAYER_2":5},"boards":{"PLAYER_1":["..........", "..."],"PLAYER_2":["..........", "..."]}}}
+```
 
 ## 5. Connection Termination
 
@@ -304,3 +345,7 @@ except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutEr
     logger.warning(f'Connection lost abruptly: {e}')
     trigger_state_transition("CLIENT_DISCONNECTED", player_id)
 ```
+
+### Stateful reconnect (Sprint 5)
+
+An abrupt drop (EOF, 'ConnectionResetError', 'BrokenPipeError', or 'ConnectionAbortedError') during a game no longer ends it. The server marks the player 'TEMPORARILY_DISCONNECTED', keeps the boards, ships, scores, and turn in memory, sends 'PLAYER_DISCONNECTED' to the other player, and pauses moves and the turn timer. If a client sends 'CONNECT' with the same alias within 60 seconds, the server attaches the new socket to that player's seat and sends 'STATE_RESUME' to both players. If 60 seconds pass, the opponent wins by forfeit. A 'DISCONNECT' message (typing 'quit') is still an immediate forfeit. While a player is away, a 'MOVE' gets 'ERROR OPPONENT_DISCONNECTED'.
