@@ -28,7 +28,7 @@ the player can reconnect and continue without losing progress.
 | `ai_prompts.md`, `execution_log.txt` | Sprint 3 AI prompts and test run log |
 | `sprint_4_topology.yaml` | CML topology export (Sprint 4) |
 | `sprint_4_dns_lookup.pcap`, `sprint_4_network_report.pdf` | Sprint 4 DNS capture and report |
-| `sprint_5_report.pdf` | Impairment, reconnection, and architecture report (Sprint 5) |
+| `sprint_5_report.md` + `sprint_5_screenshots.pdf` | Impairment, reconnection, and architecture report (Sprint 5) |
 | `sprint_5_degraded_network.pcap` | Capture under latency, jitter, and packet loss (Sprint 5) |
 | `sprint_5_video_walkthrough.mp4` | Video walkthrough (Sprint 5) |
 
