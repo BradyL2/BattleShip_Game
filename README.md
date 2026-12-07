@@ -2,7 +2,7 @@
 
 **Author:** Brady Langerman  
 **Server hostname:** `server.langerman.edu` (192.168.20.100)  
-**Video walkthrough:** `sprint_5_video_walkthrough.mp4` (or link: PASTE_LINK_HERE)
+**Video walkthrough:** `sprint_5_video_walkthrough.mp4`
 
 ## Project description
 A two-player Battleship game played in the terminal over TCP. The server holds the
